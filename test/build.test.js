@@ -251,6 +251,68 @@ test('npm run build exits with an error and writes no dist/ when an entry is rej
   assert.ok(!fs.existsSync(path.join(dir, 'dist')));
 });
 
+// ---- a failed build never leaves an old dist/ (Issue #10 review) ----
+
+function setConfig(dir, overrides) {
+  fs.writeFileSync(path.join(dir, 'trailmark.config.json'), JSON.stringify(config(overrides)));
+}
+
+test('a rejected setting removes a dist/ left by an earlier good build', (t) => {
+  const dir = makeProject(t);
+  build({ rootDir: dir });
+  assert.ok(fs.existsSync(path.join(dir, 'dist', 'manifest.json')), 'the first build should succeed');
+
+  setConfig(dir, { allowedDomains: ['https://example.com'] });
+  assert.throws(() => build({ rootDir: dir }), /scheme/);
+  assert.ok(!fs.existsSync(path.join(dir, 'dist')), 'the old dist/ must be removed');
+});
+
+test('a bad siteKey or version also removes an existing dist/', (t) => {
+  const dir = makeProject(t);
+  for (const overrides of [{ siteKey: 'too-short' }, { version: 'v1' }]) {
+    setConfig(dir, {});
+    build({ rootDir: dir });
+    setConfig(dir, overrides);
+    assert.throws(() => build({ rootDir: dir }), BuildError);
+    assert.ok(!fs.existsSync(path.join(dir, 'dist')), `dist/ must be removed for ${JSON.stringify(overrides)}`);
+  }
+});
+
+test('a config file that is not valid JSON removes an existing dist/', (t) => {
+  const dir = makeProject(t);
+  build({ rootDir: dir });
+  fs.writeFileSync(path.join(dir, 'trailmark.config.json'), '{ "name": "Trailmark", ');
+
+  assert.throws(() => build({ rootDir: dir }), /not valid JSON/);
+  assert.ok(!fs.existsSync(path.join(dir, 'dist')));
+});
+
+test('a missing source file removes an existing dist/', (t) => {
+  const dir = makeProject(t);
+  build({ rootDir: dir });
+  fs.rmSync(path.join(dir, 'extension', 'popup.js'));
+
+  assert.throws(() => build({ rootDir: dir }), /Missing source files: extension\/popup\.js/);
+  assert.ok(!fs.existsSync(path.join(dir, 'dist')));
+});
+
+test('npm run build after a good build: a rejected entry fails, says dist/ was removed, and removes it', (t) => {
+  const dir = makeProject(t);
+  fs.mkdirSync(path.join(dir, 'scripts'));
+  fs.copyFileSync(BUILD_SCRIPT, path.join(dir, 'scripts', 'build.js'));
+  const script = path.join(dir, 'scripts', 'build.js');
+
+  execFileSync(process.execPath, [script], { cwd: dir, encoding: 'utf8' });
+  assert.ok(fs.existsSync(path.join(dir, 'dist', 'manifest.json')));
+
+  setConfig(dir, { allowedDomains: ['example.com/home'] });
+  const result = spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Build failed: allowedDomains entry "example\.com\/home" is not valid/);
+  assert.match(result.stderr, /dist\/ was removed/);
+  assert.ok(!fs.existsSync(path.join(dir, 'dist')));
+});
+
 test('the build script succeeds from the command line', (t) => {
   const dir = makeProject(t);
   fs.mkdirSync(path.join(dir, 'scripts'));

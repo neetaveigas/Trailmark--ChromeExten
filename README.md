@@ -49,5 +49,10 @@ uppercase letters) stops the build with an error naming the entry. The build
 always gives the extension access to the collector at
 `http://localhost:4317`.
 
+**A failed build always removes `dist/`.** Whatever the error (a bad setting,
+a missing file), no old build is left behind, so you cannot reload an
+earlier build in Chrome and think your change worked. Fix the error and run
+`npm run build` again.
+
 The tracking features, the "What Trailmark collects" table, and Known issues
 are added here as the code is written (see `PLAN.md`).

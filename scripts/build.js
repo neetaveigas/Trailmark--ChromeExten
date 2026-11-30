@@ -219,32 +219,33 @@ function checkOutput(outDir, manifest) {
 }
 
 /**
- * Runs the whole build. Settings are checked before dist/ is touched, so a
- * rejected setting leaves no new dist/. If a later step fails, the incomplete
- * dist/ is deleted so it cannot be loaded by mistake.
+ * Runs the whole build. The old dist/ is deleted first, and any failure
+ * deletes whatever was written, so a failed build always leaves no dist/
+ * (Issue #10 review). An old build can therefore never be reloaded in Chrome
+ * by mistake after a change was rejected.
  */
 function build({ rootDir = path.resolve(__dirname, '..'), outDir } = {}) {
   const distDir = outDir || path.join(rootDir, 'dist');
   const extensionDir = path.join(rootDir, 'extension');
   const sharedDir = path.join(extensionDir, 'shared');
 
-  const config = readJson(path.join(rootDir, 'trailmark.config.json'));
-  const template = readJson(path.join(rootDir, 'manifest.template.json'));
-  const manifest = createManifest(config, template);
-
-  const sources = [
-    ...ROOT_FILES.map((file) => path.join(extensionDir, file)),
-    ...SHARED_FILES.map((file) => path.join(sharedDir, file)),
-  ];
-  const missing = sources.filter((file) => !fs.existsSync(file));
-  if (missing.length > 0) {
-    throw new BuildError(
-      `Missing source files: ${missing.map((file) => path.relative(rootDir, file).split(path.sep).join('/')).join(', ')}.`
-    );
-  }
-
   fs.rmSync(distDir, { recursive: true, force: true });
   try {
+    const config = readJson(path.join(rootDir, 'trailmark.config.json'));
+    const template = readJson(path.join(rootDir, 'manifest.template.json'));
+    const manifest = createManifest(config, template);
+
+    const sources = [
+      ...ROOT_FILES.map((file) => path.join(extensionDir, file)),
+      ...SHARED_FILES.map((file) => path.join(sharedDir, file)),
+    ];
+    const missing = sources.filter((file) => !fs.existsSync(file));
+    if (missing.length > 0) {
+      throw new BuildError(
+        `Missing source files: ${missing.map((file) => path.relative(rootDir, file).split(path.sep).join('/')).join(', ')}.`
+      );
+    }
+
     fs.mkdirSync(distDir, { recursive: true });
     for (const file of ROOT_FILES) {
       fs.copyFileSync(path.join(extensionDir, file), path.join(distDir, file));
@@ -260,11 +261,11 @@ function build({ rootDir = path.resolve(__dirname, '..'), outDir } = {}) {
     fs.writeFileSync(path.join(distDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
     checkOutput(distDir, manifest);
+    return { distDir, manifest };
   } catch (error) {
     fs.rmSync(distDir, { recursive: true, force: true });
     throw error;
   }
-  return { distDir, manifest };
 }
 
 if (require.main === module) {
@@ -274,6 +275,7 @@ if (require.main === module) {
     console.log('Load it at chrome://extensions with "Load unpacked".');
   } catch (error) {
     console.error(`Build failed: ${error.message}`);
+    console.error('dist/ was removed, so no old build is left to load. Fix the error and run npm run build again.');
     process.exitCode = 1;
   }
 }
