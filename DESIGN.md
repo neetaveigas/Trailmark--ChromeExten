@@ -508,9 +508,10 @@ constant in the extension's `scripts/build.js` (section 6).
 | `GET /summary` | `200`, `application/json`: running totals of every stored event (section 3, "Collector running totals") |
 | `GET /` | `200`, the static dashboard page |
 | `GET /test` | `200`, the manual test page |
+| Any request whose `Host` is not `localhost:4317`, `127.0.0.1:4317` or `[::1]:4317`, or that has no `Host` (section 6, DNS rebinding) | `403 Forbidden`; checked before anything else; nothing read, returned or stored |
 | Anything else | `404 Not Found` |
 
-Error responses (`400`, `413`, `415`) have a JSON body
+Error responses (`400`, `403`, `413`, `415`) have a JSON body
 `{ "error": "<short reason>" }` that never repeats event values. Every
 response sets `X-Content-Type-Options: nosniff`, and no response sends CORS
 headers (section 6).
@@ -803,6 +804,20 @@ Together, the two rules close the gap: a web page cannot send
 and every request type that skips the preflight is rejected with `415`. The
 extension is unaffected, because the service worker always sends
 `Content-Type: application/json` and has host permission for the collector.
+
+**Collector rule: accept only its own `Host` (DNS rebinding, Issue #11
+review).** Listening only on `127.0.0.1` and `::1` keeps other computers out,
+but not another website in the same browser: a page on `evil.example` can
+change its DNS record to point at `127.0.0.1` and then fetch
+`http://evil.example:4317/events`. The browser treats that as the page's own
+site, so CORS does not apply, and the page could read the event log and post
+fake JSON events. The only difference is the `Host` header. The collector
+therefore checks `Host` before anything else and accepts only
+`localhost:4317`, `127.0.0.1:4317` and `[::1]:4317` (on the port it was
+started with, compared case-insensitively). Any other value, or no `Host`,
+gets `403` with `{ "error": "unexpected Host header" }`, `nosniff` and no
+CORS headers, and nothing is read, returned or stored. The extension is
+unaffected, because it always calls `http://localhost:4317`.
 
 ### Background Service Worker Configuration
 The service worker is registered in `manifest.json` as a classic script:
