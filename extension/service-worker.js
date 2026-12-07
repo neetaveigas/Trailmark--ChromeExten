@@ -1,7 +1,7 @@
 /*
  * Trailmark service worker (classic script, Manifest V3).
  *
- * FR-3.1, FR-3.2, FR-4.1 to FR-4.5, NFR-4, NFR-5.
+ * FR-3.1, FR-3.2, FR-4.1 to FR-4.5, FR-5.1 to FR-5.3, NFR-4, NFR-5.
  * Must stay a classic script (no "type": "module" in manifest) so importScripts()
  * works. All Chrome event listeners are registered synchronously at top level.
  */
@@ -13,10 +13,21 @@ importScripts('shared/events.js', 'shared/tracking-logic.js', 'shared/serial-que
 const TRAILMARK_SITE_KEY = '__TRAILMARK_SITE_KEY__';
 const TRAILMARK_COLLECTOR_URL = '__TRAILMARK_COLLECTOR_URL__';
 
+const DWELL_STATE_KEY = 'dwellState';
+
 const Events = globalThis.TrailmarkEvents;
+const TrackingLogic = globalThis.TrailmarkTracking;
+const SerialQueue = globalThis.TrailmarkSerialQueue;
+
+const stateQueue = SerialQueue.createSerialQueue();
 
 let installIdPromise;
 let sessionIdPromise;
+
+function logWorkerError(context, error) {
+  const message = error && error.message ? error.message : String(error);
+  console.warn(`[Trailmark] ${context}:`, message);
+}
 
 function getOrCreateInstallId() {
   if (!installIdPromise) {
@@ -70,16 +81,16 @@ async function postEvent(event) {
       console.warn(`[Trailmark] Collector rejected ${event.event} with status ${response.status}`);
     }
   } catch (error) {
-    console.warn('[Trailmark] Failed to send event to collector:', error.message);
+    logWorkerError('Failed to send event to collector', error);
   }
 }
 
-async function handlePageEvent(validatedMessage) {
+async function sendEventWithMetadata(payload) {
   const [installId, browserSessionId] = await Promise.all([
     getOrCreateInstallId(),
     getOrCreateSessionId(),
   ]);
-  const event = Events.buildCollectorEvent(validatedMessage, {
+  const event = Events.buildCollectorEvent(payload, {
     siteKey: TRAILMARK_SITE_KEY,
     installId,
     browserSessionId,
@@ -88,10 +99,42 @@ async function handlePageEvent(validatedMessage) {
   await postEvent(event);
 }
 
+function dispatchWorkerEvents(eventsToSend) {
+  for (const payload of eventsToSend) {
+    sendEventWithMetadata(payload).catch((error) => {
+      logWorkerError(`Error sending ${payload.event}`, error);
+    });
+  }
+}
+
+async function getTabSafely(tabId) {
+  try {
+    return await chrome.tabs.get(tabId);
+  } catch (error) {
+    return null;
+  }
+}
+
+/**
+ * Issue #3 & #6 / DESIGN.md section 5: reads dwellState strictly from
+ * chrome.storage.session (never chrome.storage.local), computes the pure
+ * transition, persists the updated state, and dispatches resulting events
+ * without awaiting network sends inside the queue.
+ */
+function runTabStateUpdate(buildEvent) {
+  return stateQueue.run(async () => {
+    const tabEvent = await buildEvent();
+    const stored = await chrome.storage.session.get(DWELL_STATE_KEY);
+    const next = TrackingLogic.applyTabEvent(stored[DWELL_STATE_KEY], tabEvent, Date.now());
+    await chrome.storage.session.set({ [DWELL_STATE_KEY]: next.state });
+    dispatchWorkerEvents(next.eventsToSend);
+  });
+}
+
 // FR-4.4: all event listeners are registered synchronously at top level.
 chrome.runtime.onInstalled.addListener(() => {
   getOrCreateInstallId().catch((error) => {
-    console.warn('[Trailmark] Failed to initialize installId:', error.message);
+    logWorkerError('Failed to initialize installId', error);
   });
 });
 
@@ -109,14 +152,49 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  handlePageEvent(check.value)
+  sendEventWithMetadata(check.value)
     .then(() => {
       sendResponse({ ok: true });
     })
     .catch((error) => {
-      console.warn('[Trailmark] Error handling page event:', error.message);
+      logWorkerError('Error handling page event', error);
       sendResponse({ ok: false, error: error.message });
     });
 
   return true;
+});
+
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  runTabStateUpdate(async () => {
+    const tab = await getTabSafely(activeInfo.tabId);
+    return {
+      type: 'tabActivated',
+      tabId: activeInfo.tabId,
+      url: tab ? tab.url : undefined,
+    };
+  }).catch((error) => {
+    logWorkerError('Error handling tab activation', error);
+  });
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo || (changeInfo.url === undefined && changeInfo.status !== 'loading' && changeInfo.status !== 'complete')) {
+    return;
+  }
+  runTabStateUpdate(async () => ({
+    type: 'tabUpdated',
+    tabId,
+    url: tab ? tab.url : undefined,
+  })).catch((error) => {
+    logWorkerError('Error handling tab update', error);
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  runTabStateUpdate(async () => ({
+    type: 'tabClosed',
+    tabId,
+  })).catch((error) => {
+    logWorkerError('Error handling tab close', error);
+  });
 });

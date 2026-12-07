@@ -333,6 +333,12 @@ test('service worker registers top-level listeners, shares one browserSessionId 
         onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
         onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
       },
+      tabs: {
+        get: async () => null,
+        onActivated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+      },
       storage: {
         local: {
           async get(key) {

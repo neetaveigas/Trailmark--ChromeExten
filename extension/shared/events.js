@@ -344,11 +344,7 @@
     );
   }
 
-  /**
-   * Combines a validated page message with the worker's common metadata into the
-   * exact contract shape defined in DESIGN.md section 4.
-   */
-  function buildCollectorEvent(validatedMessage, metadata) {
+  function assertCommonMetadata(metadata) {
     if (!metadata || typeof metadata !== 'object') {
       throw new Error('metadata is required');
     }
@@ -364,45 +360,121 @@
     if (!isIsoDateString(metadata.sentAt)) {
       throw new Error('invalid sentAt');
     }
+  }
 
-    const check = validatePageMessage(validatedMessage);
-    if (!check.ok) {
-      throw new Error(check.error);
-    }
-    const msg = check.value;
-
-    const event = {
-      event: msg.event,
-      siteKey: metadata.siteKey,
-      installId: metadata.installId,
-      browserSessionId: metadata.browserSessionId,
-      collectedAt: msg.collectedAt,
-      sentAt: metadata.sentAt,
-      source: msg.source,
-      hostname: msg.hostname,
-    };
-
-    if (msg.event === 'tmPageView') {
-      event.path = msg.path;
-      if (msg.referrerHostname !== undefined) {
-        event.referrerHostname = msg.referrerHostname;
+  function assignSiteIdentity(target, source, hostKey, restrictedKey) {
+    if (source[restrictedKey] === true) {
+      if (source[hostKey] !== undefined) {
+        throw new Error(`${hostKey} and ${restrictedKey} cannot both be set`);
       }
-    } else if (msg.event === 'tmClick') {
-      event.tag = msg.tag;
-      for (const attr of CLICK_OPTIONAL_ATTRS) {
-        if (msg[attr] !== undefined) {
-          event[attr] = msg[attr];
+      target[restrictedKey] = true;
+      return;
+    }
+    if (!isValidHostnameValue(source[hostKey])) {
+      throw new Error(`invalid ${hostKey}`);
+    }
+    target[hostKey] = source[hostKey];
+  }
+
+  /**
+   * Combines a validated page message or worker tab payload with the worker's
+   * common metadata into the exact contract shape defined in DESIGN.md section 4.
+   */
+  function buildCollectorEvent(payload, metadata) {
+    assertCommonMetadata(metadata);
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('payload must be an object');
+    }
+
+    if (payload.source === 'page') {
+      const check = validatePageMessage(payload);
+      if (!check.ok) {
+        throw new Error(check.error);
+      }
+      const msg = check.value;
+
+      const event = {
+        event: msg.event,
+        siteKey: metadata.siteKey,
+        installId: metadata.installId,
+        browserSessionId: metadata.browserSessionId,
+        collectedAt: msg.collectedAt,
+        sentAt: metadata.sentAt,
+        source: msg.source,
+        hostname: msg.hostname,
+      };
+
+      if (msg.event === 'tmPageView') {
+        event.path = msg.path;
+        if (msg.referrerHostname !== undefined) {
+          event.referrerHostname = msg.referrerHostname;
+        }
+      } else if (msg.event === 'tmClick') {
+        event.tag = msg.tag;
+        for (const attr of CLICK_OPTIONAL_ATTRS) {
+          if (msg[attr] !== undefined) {
+            event[attr] = msg[attr];
+          }
         }
       }
+      return event;
     }
 
-    return event;
+    if (payload.source === 'worker') {
+      if (!isIsoDateString(payload.collectedAt)) {
+        throw new Error('invalid collectedAt');
+      }
+      const event = {
+        event: payload.event,
+        siteKey: metadata.siteKey,
+        installId: metadata.installId,
+        browserSessionId: metadata.browserSessionId,
+        collectedAt: payload.collectedAt,
+        sentAt: metadata.sentAt,
+        source: 'worker',
+      };
+
+      if (payload.event === 'tmTabActivated') {
+        if (!Number.isInteger(payload.tabId)) {
+          throw new Error('invalid tabId');
+        }
+        event.tabId = payload.tabId;
+        assignSiteIdentity(event, payload, 'hostname', 'restricted');
+
+        if (payload.previousTabId !== undefined) {
+          if (!Number.isInteger(payload.previousTabId)) {
+            throw new Error('invalid previousTabId');
+          }
+          if (typeof payload.previousDwellMs !== 'number' || !Number.isFinite(payload.previousDwellMs) || payload.previousDwellMs < 0) {
+            throw new Error('invalid previousDwellMs');
+          }
+          event.previousTabId = payload.previousTabId;
+          assignSiteIdentity(event, payload, 'previousHostname', 'previousRestricted');
+          event.previousDwellMs = payload.previousDwellMs;
+        }
+        return event;
+      }
+
+      if (payload.event === 'tmTabClosed') {
+        if (!Number.isInteger(payload.tabId)) {
+          throw new Error('invalid tabId');
+        }
+        event.tabId = payload.tabId;
+        assignSiteIdentity(event, payload, 'hostname', 'restricted');
+        return event;
+      }
+
+      throw new Error('unknown worker event');
+    }
+
+    throw new Error('invalid source');
   }
 
   const Events = {
     DEFAULT_COLLECTOR_ORIGIN,
     hostnameFromUrl,
     isValidSiteKey,
+    isValidHostnameValue,
     cleanPath,
     shouldTrackPage,
     isPasswordField,
