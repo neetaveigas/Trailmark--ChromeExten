@@ -177,10 +177,46 @@ test('closing a previously seen allowed tab uses its last known hostname even wh
   assert.equal(closedBg.state.activeTab.tabId, 20);
   assert.equal('10' in closedBg.state.tabs, false);
 
-  // Close active tab 20 -> clears activeTab
+  // Close active tab 20 -> clears activeTab and preserves it in previousTab
   const closedActive = Tracking.applyTabEvent(closedBg.state, { type: 'tabClosed', tabId: 20 }, t0 + 9000);
   assert.equal(closedActive.eventsToSend[0].hostname, 'docs.example.com');
   assert.equal(closedActive.state.activeTab, null);
+  assert.equal(closedActive.state.previousTab.tabId, 20);
+});
+
+test('closing the active tab keeps previousTabId and previousDwellMs in both event orders', () => {
+  const t0 = Date.parse('2026-12-02T10:00:00.000Z');
+  const start = Tracking.applyTabEvent(null, { type: 'tabActivated', tabId: 1, url: 'https://example.com/article' }, t0);
+
+  // Order 1: onActivated(tab 2) fires BEFORE onRemoved(tab 1)
+  const actFirst = Tracking.applyTabEvent(start.state, { type: 'tabActivated', tabId: 2, url: 'https://docs.example.com/' }, t0 + 5000);
+  const remSecond = Tracking.applyTabEvent(actFirst.state, { type: 'tabClosed', tabId: 1 }, t0 + 5005);
+
+  assert.equal(actFirst.eventsToSend[0].previousTabId, 1);
+  assert.equal(actFirst.eventsToSend[0].previousHostname, 'example.com');
+  assert.equal(actFirst.eventsToSend[0].previousDwellMs, 5000);
+  assert.equal(remSecond.eventsToSend[0].event, 'tmTabClosed');
+  assert.equal(remSecond.eventsToSend[0].hostname, 'example.com');
+  assert.equal(remSecond.state.activeTab.tabId, 2);
+
+  // Order 2: onRemoved(tab 1) fires BEFORE onActivated(tab 2)
+  const remFirst = Tracking.applyTabEvent(start.state, { type: 'tabClosed', tabId: 1 }, t0 + 5000);
+  const actSecond = Tracking.applyTabEvent(remFirst.state, { type: 'tabActivated', tabId: 2, url: 'https://docs.example.com/' }, t0 + 5005);
+
+  assert.equal(remFirst.eventsToSend[0].event, 'tmTabClosed');
+  assert.equal(remFirst.eventsToSend[0].hostname, 'example.com');
+  assert.equal(actSecond.eventsToSend[0].previousTabId, 1);
+  assert.equal(actSecond.eventsToSend[0].previousHostname, 'example.com');
+  assert.equal(actSecond.eventsToSend[0].previousDwellMs, 5000);
+  assert.equal(actSecond.state.activeTab.tabId, 2);
+  assert.equal(actSecond.state.previousTab, null);
+});
+
+test('classifyTabUrl treats collector dashboard as restricted and /test as localhost', () => {
+  assert.deepEqual(Tracking.classifyTabUrl('http://localhost:4317/'), { restricted: true });
+  assert.deepEqual(Tracking.classifyTabUrl('http://localhost:4317/events'), { restricted: true });
+  assert.deepEqual(Tracking.classifyTabUrl('http://localhost:4317/test'), { hostname: 'localhost' });
+  assert.deepEqual(Tracking.classifyTabUrl('https://example.com/'), { hostname: 'example.com' });
 });
 
 test('tabUpdated updates tab site classification without resetting active dwell start time', () => {

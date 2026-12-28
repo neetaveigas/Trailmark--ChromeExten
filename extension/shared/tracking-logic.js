@@ -24,18 +24,21 @@
   function createEmptyState() {
     return {
       activeTab: null,
+      previousTab: null,
       tabs: {},
     };
   }
 
   /**
-   * Classifies a tab URL into either { hostname } for permitted http/https pages
-   * or { restricted: true } for chrome://, blank tabs, missing URLs, or sites
-   * outside host_permissions. Hostname and restricted are mutually exclusive.
+   * Classifies a tab URL into either { hostname } for permitted trackable pages
+   * or { restricted: true } for chrome://, blank tabs, missing URLs, sites
+   * outside host_permissions, or the collector dashboard itself (DESIGN.md
+   * section 8, open question 5: collector origin except /test).
+   * Hostname and restricted are mutually exclusive.
    */
   function classifyTabUrl(url) {
     const hostname = Events.hostnameFromUrl(url);
-    if (hostname) {
+    if (hostname && Events.shouldTrackPage(url)) {
       return { hostname };
     }
     return { restricted: true };
@@ -49,6 +52,24 @@
       return { hostname: entry.hostname };
     }
     return { restricted: true };
+  }
+
+  function normalizeTimedTab(rawTab) {
+    if (!rawTab || typeof rawTab !== 'object' || !Number.isInteger(rawTab.tabId)) {
+      return null;
+    }
+    if (typeof rawTab.startedAtMs !== 'number' || !Number.isFinite(rawTab.startedAtMs)) {
+      return null;
+    }
+    const normalized = {
+      tabId: rawTab.tabId,
+      ...normalizeSiteEntry(rawTab),
+      startedAtMs: rawTab.startedAtMs,
+    };
+    if (typeof rawTab.endedAtMs === 'number' && Number.isFinite(rawTab.endedAtMs)) {
+      normalized.endedAtMs = rawTab.endedAtMs;
+    }
+    return normalized;
   }
 
   /**
@@ -67,23 +88,11 @@
       }
     }
 
-    let activeTab = null;
-    const rawActive = rawState.activeTab;
-    if (rawActive && typeof rawActive === 'object' && Number.isInteger(rawActive.tabId)) {
-      const site = normalizeSiteEntry(rawActive);
-      const startedAtMs = typeof rawActive.startedAtMs === 'number' && Number.isFinite(rawActive.startedAtMs)
-        ? rawActive.startedAtMs
-        : null;
-      if (startedAtMs !== null) {
-        activeTab = {
-          tabId: rawActive.tabId,
-          ...site,
-          startedAtMs,
-        };
-      }
-    }
-
-    return { activeTab, tabs };
+    return {
+      activeTab: normalizeTimedTab(rawState.activeTab),
+      previousTab: normalizeTimedTab(rawState.previousTab),
+      tabs,
+    };
   }
 
   function computeDwellMs(startedAtMs, nowMs) {
@@ -112,6 +121,7 @@
             ...site,
             startedAtMs: prev.startedAtMs,
           },
+          previousTab: state.previousTab,
           tabs: nextTabs,
         },
         eventsToSend: [],
@@ -126,14 +136,18 @@
       ...site,
     };
 
-    if (prev) {
-      payload.previousTabId = prev.tabId;
-      if (prev.restricted || !prev.hostname) {
+    // Use activeTab if still open, or previousTab if the active tab closed right
+    // before onActivated fired (Issue #13 review).
+    const previous = prev || state.previousTab;
+    if (previous) {
+      const dwellEndMs = typeof previous.endedAtMs === 'number' ? previous.endedAtMs : nowMs;
+      payload.previousTabId = previous.tabId;
+      if (previous.restricted || !previous.hostname) {
         payload.previousRestricted = true;
       } else {
-        payload.previousHostname = prev.hostname;
+        payload.previousHostname = previous.hostname;
       }
-      payload.previousDwellMs = computeDwellMs(prev.startedAtMs, nowMs);
+      payload.previousDwellMs = computeDwellMs(previous.startedAtMs, dwellEndMs);
     }
 
     return {
@@ -143,6 +157,7 @@
           ...site,
           startedAtMs: nowMs,
         },
+        previousTab: null,
         tabs: nextTabs,
       },
       eventsToSend: [payload],
@@ -169,6 +184,7 @@
     return {
       state: {
         activeTab: nextActiveTab,
+        previousTab: state.previousTab,
         tabs: nextTabs,
       },
       eventsToSend: [],
@@ -190,9 +206,18 @@
     const nextTabs = { ...state.tabs };
     delete nextTabs[key];
 
-    const nextActiveTab = state.activeTab && state.activeTab.tabId === event.tabId
-      ? null
-      : state.activeTab;
+    const closingActive = state.activeTab && state.activeTab.tabId === event.tabId;
+    const nextActiveTab = closingActive ? null : state.activeTab;
+    // Keep the closed active tab's dwell info until the next tab activates so
+    // onRemoved firing before onActivated never loses its dwell time (Issue #13).
+    const nextPreviousTab = closingActive
+      ? {
+          tabId: state.activeTab.tabId,
+          ...normalizeSiteEntry(state.activeTab),
+          startedAtMs: state.activeTab.startedAtMs,
+          endedAtMs: nowMs,
+        }
+      : state.previousTab;
 
     const payload = {
       event: 'tmTabClosed',
@@ -205,6 +230,7 @@
     return {
       state: {
         activeTab: nextActiveTab,
+        previousTab: nextPreviousTab,
         tabs: nextTabs,
       },
       eventsToSend: [payload],
